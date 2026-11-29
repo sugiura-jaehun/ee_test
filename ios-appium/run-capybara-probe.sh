@@ -50,9 +50,10 @@ record_pid=$!
 sleep 1
 
 export BUNDLE_GEMFILE="$PWD/android-appium/Gemfile"
+export SMOKE_BROWSER="safari"
 export SCREENSHOT_PATH="$output/final.png"
 status=0
-bundle exec ruby ios-appium/capybara_safari_smoke.rb 2>&1 | tee "$output/test.log" || status=$?
+bundle exec ruby android-appium/mobile_smoke.rb 2>&1 | tee "$output/test.log" || status=$?
 
 if [[ ! -s "$output/final.png" ]]; then
   xcrun simctl io "$SIMULATOR_UDID" screenshot "$output/final.png" || true

@@ -1,4 +1,4 @@
-name: iPhone Safari with Capybara and Appium
+name: Mobile Browser E2E (Android Chrome & iOS 26.5 Safari)
 on:
   push:
     branches: [ios-safari-capybara-probe]
@@ -8,7 +8,137 @@ permissions:
   contents: read
 
 jobs:
-  safari:
+  android-chrome:
+    name: Android Chrome (Capybara + Selenium + Appium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          working-directory: android-appium
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: android-appium/package-lock.json
+      - name: Install Appium
+        run: npm ci --prefix android-appium
+      - name: Configure cache paths
+        run: |
+          printf '%s\n' "APPIUM_HOME=$RUNNER_TEMP/appium-home" \
+            "CHROMEDRIVER_CACHE_DIR=$RUNNER_TEMP/appium-chromedrivers" \
+            "ANDROID_SDK_CACHE_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+      - name: Cache installed Appium driver
+        id: appium-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.APPIUM_HOME }}
+          key: appium-uiautomator2-6.7.1-node22-v1-${{ runner.os }}-${{ hashFiles('android-appium/package-lock.json') }}
+      - name: Install UiAutomator2
+        if: steps.appium-cache.outputs.cache-hit != 'true'
+        run: android-appium/node_modules/.bin/appium driver install uiautomator2@6.7.1
+      - name: Save installed Appium driver
+        if: steps.appium-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.APPIUM_HOME }}
+          key: ${{ steps.appium-cache.outputs.cache-primary-key }}
+      - name: Cache downloaded ChromeDrivers
+        id: chromedriver-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.CHROMEDRIVER_CACHE_DIR }}
+          key: android-chromedriver-api34-v2-${{ runner.os }}
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Restore Android emulator and SDK image
+        id: emulator-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_CACHE_ROOT }}/system-images/android-34/google_apis_playstore/x86_64
+            ${{ env.ANDROID_SDK_CACHE_ROOT }}/emulator
+          key: android-sdk-api34-playstore-x64-ubuntu2404-v1
+      - name: Run recorded Chrome smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          SMOKE_START_URL: ${{ secrets.ONCE_SAFARI_START_URL }}
+          SMOKE_START_LABEL: ${{ secrets.ONCE_SAFARI_LINK_LABEL }}
+          SMOKE_DESTINATION_LABEL: ${{ secrets.ONCE_SAFARI_DESTINATION_LABEL }}
+        with:
+          api-level: 34
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_6
+          avd-name: appium-pixel
+          emulator-boot-timeout: 120
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          disable-animations: true
+          script: bash android-appium/run-recorded-smoke.sh
+      - name: Save Android emulator and SDK image
+        if: always() && steps.emulator-cache.outputs.cache-primary-key && steps.emulator-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_CACHE_ROOT }}/system-images/android-34/google_apis_playstore/x86_64
+            ${{ env.ANDROID_SDK_CACHE_ROOT }}/emulator
+          key: ${{ steps.emulator-cache.outputs.cache-primary-key }}
+      - name: Check for downloaded ChromeDrivers
+        id: downloaded-chromedriver
+        if: always() && steps.chromedriver-cache.outputs.cache-primary-key && steps.chromedriver-cache.outputs.cache-hit != 'true'
+        run: |
+          if find "$CHROMEDRIVER_CACHE_DIR" -type f -name 'chromedriver*' -executable -print -quit | grep -q .; then
+            echo 'present=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save downloaded ChromeDrivers
+        if: always() && steps.downloaded-chromedriver.outputs.present == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CHROMEDRIVER_CACHE_DIR }}
+          key: ${{ steps.chromedriver-cache.outputs.cache-primary-key }}
+      - name: Upload Android diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-appium-diagnostics
+          path: |
+            ${{ runner.temp }}/android-appium-recording/*.log
+            ${{ runner.temp }}/android-appium-recording/*.png
+          if-no-files-found: warn
+      - name: Compress Android screen recording (fast)
+        if: always()
+        timeout-minutes: 3
+        run: |
+          original="$RUNNER_TEMP/android-chrome-original.mp4"
+          [[ -s "$original" ]] || exit 0
+          if command -v ffmpeg >/dev/null 2>&1; then
+            export FFMPEG_BIN="$(command -v ffmpeg)"
+          else
+            python3 -m pip install --disable-pip-version-check --only-binary=:all: \
+              --no-deps --target "$RUNNER_TEMP/android-ffmpeg" imageio-ffmpeg==0.6.0
+            FFMPEG_BIN=$(PYTHONPATH="$RUNNER_TEMP/android-ffmpeg" python3 -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')
+            export FFMPEG_BIN
+          fi
+          output="$RUNNER_TEMP/android-appium-recording/android-chrome.mp4"
+          bash ios-appium/compress-recording.sh "$original" "$RUNNER_TEMP/android-chrome-compressed.mp4"
+          mv "$RUNNER_TEMP/android-chrome-compressed.mp4" "$output"
+      - name: Upload compressed Android recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-appium-recording
+          path: ${{ runner.temp }}/android-appium-recording/android-chrome.mp4
+          if-no-files-found: warn
+
+  ios-safari:
     name: iOS 26.5 Safari (Capybara + Selenium + Appium)
     runs-on: macos-26
     timeout-minutes: 15
@@ -88,7 +218,6 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Run recorded Safari smoke test
         env:
-          IOS_DRIVER_MODE: safari-driver
           SMOKE_START_URL: ${{ secrets.ONCE_SAFARI_START_URL }}
           SMOKE_START_LABEL: ${{ secrets.ONCE_SAFARI_LINK_LABEL }}
           SMOKE_DESTINATION_LABEL: ${{ secrets.ONCE_SAFARI_DESTINATION_LABEL }}
@@ -102,7 +231,7 @@ jobs:
             ${{ runner.temp }}/ios-appium-recording/*.log
             ${{ runner.temp }}/ios-appium-recording/*.png
           if-no-files-found: warn
-      - name: Compress screen recording (fast)
+      - name: Compress Safari screen recording (fast)
         if: always()
         timeout-minutes: 3
         run: |
@@ -113,7 +242,7 @@ jobs:
           output="$RUNNER_TEMP/ios-appium-recording/iphone-safari.mp4"
           bash ios-appium/compress-recording.sh "$original" "$RUNNER_TEMP/iphone-safari-compressed.mp4"
           mv "$RUNNER_TEMP/iphone-safari-compressed.mp4" "$output"
-      - name: Upload compressed recording
+      - name: Upload compressed Safari recording
         if: always()
         uses: actions/upload-artifact@v4
         with:
