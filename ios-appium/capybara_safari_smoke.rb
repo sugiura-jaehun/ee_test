@@ -1,5 +1,6 @@
 require 'capybara'
 require 'json'
+require 'net/http'
 require 'selenium-webdriver'
 require 'uri'
 
@@ -10,6 +11,83 @@ start_url = ENV.fetch('SMOKE_START_URL')
 start_label = ENV.fetch('SMOKE_START_LABEL')
 destination_label = ENV.fetch('SMOKE_DESTINATION_LABEL', '')
 udid = ENV.fetch('SIMULATOR_UDID')
+wda_url = ENV.fetch('WDA_URL', 'http://127.0.0.1:8100')
+
+class WdaClient
+  def initialize(base_url)
+    @base_uri = URI(base_url)
+    @session_id = nil
+  end
+
+  def start_session
+    # Empty capabilities attach to the currently foregrounded app (Safari) without relaunching it.
+    res = request(:post, '/session', { capabilities: { alwaysMatch: {} } })
+    @session_id = res.dig('value', 'sessionId') || res['sessionId']
+    raise "WDA did not return a sessionId: #{res.inspect}" unless @session_id
+
+    puts "WDA session attached: #{@session_id}"
+    @session_id
+  end
+
+  def window_size
+    res = request(:get, "/session/#{@session_id}/window/size")
+    res.fetch('value')
+  end
+
+  def tap(x, y)
+    payload = {
+      actions: [
+        {
+          type: 'pointer',
+          id: 'finger1',
+          parameters: { pointerType: 'touch' },
+          actions: [
+            { type: 'pointerMove', duration: 0, x: x.round, y: y.round },
+            { type: 'pointerDown', button: 0 },
+            { type: 'pause', duration: 60 },
+            { type: 'pointerUp', button: 0 }
+          ]
+        }
+      ]
+    }
+    request(:post, "/session/#{@session_id}/actions", payload)
+  end
+
+  def quit
+    return unless @session_id
+
+    request(:delete, "/session/#{@session_id}")
+  rescue StandardError => e
+    warn "WDA session cleanup warning: #{e.class}: #{e.message}"
+  ensure
+    @session_id = nil
+  end
+
+  private
+
+  def request(method, path, body = nil)
+    uri = URI.join(@base_uri.to_s.end_with?('/') ? @base_uri.to_s : "#{@base_uri}/", path.sub(%r{^/}, ''))
+    http = Net::HTTP.new(uri.host, uri.port)
+    http.open_timeout = 15
+    http.read_timeout = 60
+    req = case method
+          when :get then Net::HTTP::Get.new(uri)
+          when :post then Net::HTTP::Post.new(uri)
+          when :delete then Net::HTTP::Delete.new(uri)
+          else raise "Unsupported HTTP method: #{method}"
+          end
+    if body
+      req['Content-Type'] = 'application/json'
+      req.body = JSON.generate(body)
+    end
+    resp = http.request(req)
+    parsed = resp.body && !resp.body.empty? ? JSON.parse(resp.body) : {}
+    unless resp.is_a?(Net::HTTPSuccess)
+      raise "WDA #{method.upcase} #{path} failed (#{resp.code}): #{resp.body}"
+    end
+    parsed
+  end
+end
 
 capabilities = {
   'platformName' => 'iOS',
@@ -34,6 +112,7 @@ end
 
 Capybara.default_max_wait_time = 25
 session = Capybara::Session.new(:ios_safari_appium)
+wda = WdaClient.new(wda_url)
 
 def hit_test(session, element)
   session.evaluate_script(<<~JS, element)
@@ -45,10 +124,10 @@ def hit_test(session, element)
       const hit = document.elementFromPoint(cx, cy);
       return {
         rect: {
-          top: Math.round(rect.top),
-          left: Math.round(rect.left),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height)
+          top: rect.top,
+          left: rect.left,
+          width: rect.width,
+          height: rect.height
         },
         viewport: {
           width: window.innerWidth,
@@ -62,8 +141,42 @@ def hit_test(session, element)
   JS
 end
 
+def install_event_probe(session, element)
+  session.execute_script(<<~JS, element)
+    const link = arguments[0];
+    sessionStorage.removeItem('smoke-touch-events');
+    for (const type of ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'click']) {
+      document.addEventListener(type, event => {
+        const events = JSON.parse(sessionStorage.getItem('smoke-touch-events') || '[]');
+        if (events.length < 20) {
+          const touch = (event.changedTouches && event.changedTouches[0]) || (event.touches && event.touches[0]);
+          const clientX = touch ? Math.round(touch.clientX) : (typeof event.clientX === 'number' ? Math.round(event.clientX) : null);
+          const clientY = touch ? Math.round(touch.clientY) : (typeof event.clientY === 'number' ? Math.round(event.clientY) : null);
+          events.push({
+            type,
+            hitLink: link.contains(event.target),
+            tag: event.target && event.target.tagName,
+            trusted: event.isTrusted,
+            clientX,
+            clientY
+          });
+          sessionStorage.setItem('smoke-touch-events', JSON.stringify(events));
+        }
+      }, { capture: true });
+    }
+  JS
+end
+
+def read_event_probe(session)
+  raw = session.evaluate_script("sessionStorage.getItem('smoke-touch-events')")
+  raw ? JSON.parse(raw) : []
+rescue StandardError => e
+  warn "Could not read event probe: #{e.class}: #{e.message}"
+  []
+end
+
 begin
-  puts '=== Starting iPhone Safari test with Capybara + Selenium + Appium ==='
+  puts '=== Starting Hybrid iPhone Safari test (Capybara + SafariDriver + WDA native tap) ==='
   connection_attempts = 0
   begin
     puts 'Visiting start URL...'
@@ -93,22 +206,47 @@ begin
   puts "Link geometry and hit test: #{JSON.generate(info)}"
   raise 'Target link is obscured or outside the viewport' unless info['hitIsLink']
 
-  puts 'Clicking target link via Capybara...'
-  start_link.click
-  click_method = 'capybara_click'
+  install_event_probe(session, start_link)
 
-  unless session.has_current_path?(expected_path, ignore_query: true, wait: 5)
-    # On CI macOS VMs, safaridriver native touch synthesis can be dropped by Simulator.
-    # Since hit-testing confirmed the link is visible and unobstructed, fall back to DOM click.
-    warn 'Standard WebDriver click did not trigger navigation on Simulator; falling back to DOM click'
-    session.execute_script('arguments[0].click()', start_link)
-    click_method = 'dom_click_fallback'
-    unless session.has_current_path?(expected_path, ignore_query: true, wait: 15)
-      raise "Did not reach #{expected_path} after clicking the link (actual: #{URI.parse(session.current_url).path})"
+  wda.start_session
+  screen = wda.window_size
+  puts "WDA screen size: #{JSON.generate(screen)}"
+
+  scale_x = screen['width'].to_f / info['viewport']['width'].to_f
+  # iOS 26 Safari Compact/Bottom bar places WebView directly below the Dynamic Island / status bar (~62pt on iPhone 17).
+  top_offset = 62.0
+  target_cx = info['rect']['left'] + info['rect']['width'] / 2.0
+  target_cy = info['rect']['top'] + info['rect']['height'] / 2.0
+  tap_x = (target_cx * scale_x).round
+  tap_y = (top_offset + target_cy * scale_x).round
+
+  puts "Sending WDA native touch tap at (#{tap_x}, #{tap_y}) [viewport center=(#{target_cx.round}, #{target_cy.round}), scale=#{scale_x.round(3)}, top_offset=#{top_offset}]"
+  wda.tap(tap_x, tap_y)
+
+  unless session.has_current_path?(expected_path, ignore_query: true, wait: 10)
+    events = read_event_probe(session)
+    puts "Events after first native tap: #{JSON.generate(events)}"
+    landed = events.find { |e| e['clientY'] }
+    if landed
+      measured_offset = tap_y - (landed['clientY'] * scale_x)
+      corrected_y = (measured_offset + target_cy * scale_x).round
+      puts "Calibrating top_offset from landed clientY=#{landed['clientY']}: measured_offset=#{measured_offset.round(1)}, retrying native tap at (#{tap_x}, #{corrected_y})"
+      session.execute_script("sessionStorage.removeItem('smoke-touch-events')")
+      wda.tap(tap_x, corrected_y)
+    end
+
+    unless session.has_current_path?(expected_path, ignore_query: true, wait: 12)
+      events_after = read_event_probe(session)
+      warn "Events after retry: #{JSON.generate(events_after)}"
+      raise "Native WDA tap did not navigate to #{expected_path} (actual: #{URI.parse(session.current_url).path})"
     end
   end
 
-  puts "Reached #{expected_path} (CLICK_METHOD=#{click_method})"
+  recorded_events = read_event_probe(session)
+  puts "Recorded touch events on page: #{JSON.generate(recorded_events)}"
+  trusted_touch = recorded_events.any? { |e| e['trusted'] == true && %w[touchstart touchend pointerdown click].include?(e['type']) }
+  puts "Trusted native touch confirmed: #{trusted_touch}"
+  puts "Reached #{expected_path} (CLICK_METHOD=wda_native_tap)"
 
   unless destination_label.empty?
     retries = 0
@@ -142,8 +280,9 @@ begin
     system('xcrun', 'simctl', 'io', udid, 'screenshot', ENV['SCREENSHOT_PATH'])
   end
   sleep 2
-  puts "PASS: Reached #{expected_path} via #{click_method}"
+  puts "PASS: Reached #{expected_path} via wda_native_tap (trusted=#{trusted_touch})"
 ensure
+  wda.quit
   begin
     session.driver.quit
   rescue StandardError => e

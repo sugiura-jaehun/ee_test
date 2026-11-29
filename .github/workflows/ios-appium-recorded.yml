@@ -1,7 +1,7 @@
-name: iPhone Safari with Capybara and Appium
+name: iPhone Safari Native Tap (Capybara + SafariDriver + WDA)
 on:
   push:
-    branches: [ios-safari-capybara-probe]
+    branches: [ios-safari-native-tap-probe]
   workflow_dispatch:
 
 permissions:
@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   safari:
-    name: iOS 26.5 Safari (Capybara + Selenium + Appium)
+    name: iOS 26.5 Safari Hybrid Native Tap
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,16 +30,18 @@ jobs:
         run: |
           npm ci --prefix ios-appium
           echo "APPIUM_HOME=$RUNNER_TEMP/appium-home" >> "$GITHUB_ENV"
-      - name: Cache the Appium Safari driver
+      - name: Cache Appium drivers (safari + xcuitest for WDA)
         id: driver-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.APPIUM_HOME }}
-          key: ios-appium4-safari@6.0.5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios-appium/package-lock.json') }}
-      - name: Install the Appium Safari driver
+          key: ios-appium4-safari6.0.5-xcuitest13.8.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios-appium/package-lock.json') }}
+      - name: Install Appium drivers
         if: steps.driver-cache.outputs.cache-hit != 'true'
-        run: ios-appium/node_modules/.bin/appium driver install safari@6.0.5
-      - name: Save the Appium Safari driver
+        run: |
+          ios-appium/node_modules/.bin/appium driver install safari@6.0.5
+          ios-appium/node_modules/.bin/appium driver install xcuitest@13.8.0
+      - name: Save Appium drivers
         if: steps.driver-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
@@ -48,6 +50,8 @@ jobs:
       - name: Resolve iOS 26.5 iPhone simulator
         run: |
           xcodebuild -version
+          xcode_ver=$(xcodebuild -version | head -n 1 | tr ' ' '-')
+          echo "XCODE_VERSION_KEY=$xcode_ver" >> "$GITHUB_ENV"
           xcrun simctl list devices available -j | python3 -c '
           import json, re, sys
           data = json.load(sys.stdin)["devices"]
@@ -69,6 +73,12 @@ jobs:
           print(f"SIMULATOR_IOS_VERSION={major}.{minor}")
           ' >> "$GITHUB_ENV"
           grep '^SIMULATOR_' "$GITHUB_ENV"
+      - name: Restore WebDriverAgent build cache
+        id: wda-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/wda
+          key: ios-wda-build-xcuitest13.8.0-${{ env.XCODE_VERSION_KEY }}-${{ runner.os }}-${{ runner.arch }}
       - name: Restore prebuilt FFmpeg wheel
         id: ffmpeg-cache
         uses: actions/cache/restore@v4
@@ -86,13 +96,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/ios-ffmpeg
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
-      - name: Run recorded Safari smoke test
+      - name: Run recorded Safari native-tap smoke test
         env:
-          IOS_DRIVER_MODE: safari-driver
           SMOKE_START_URL: ${{ secrets.ONCE_SAFARI_START_URL }}
           SMOKE_START_LABEL: ${{ secrets.ONCE_SAFARI_LINK_LABEL }}
           SMOKE_DESTINATION_LABEL: ${{ secrets.ONCE_SAFARI_DESTINATION_LABEL }}
         run: bash ios-appium/run-capybara-probe.sh
+      - name: Save WebDriverAgent build cache
+        if: always() && steps.wda-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/wda
+          key: ${{ steps.wda-cache.outputs.cache-primary-key }}
       - name: Upload Safari diagnostics
         if: always()
         uses: actions/upload-artifact@v4
