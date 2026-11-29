@@ -1,7 +1,7 @@
-name: iPhone Safari with Appium XCUITest
+name: iPhone Safari Capybara Appium Probe
 on:
   push:
-    branches: [ios-appium-video]
+    branches: [ios-safari-capybara-probe]
   workflow_dispatch:
 
 permissions:
@@ -9,8 +9,28 @@ permissions:
 
 jobs:
   safari:
-    runs-on: macos-26
-    timeout-minutes: 22
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-15-safari-driver
+            runner: macos-15
+            driver_mode: safari-driver
+            appium_driver: safari@6.0.5
+            native_web_tap: 'false'
+          - label: macos-26-safari-driver
+            runner: macos-26
+            driver_mode: safari-driver
+            appium_driver: safari@6.0.5
+            native_web_tap: 'false'
+          - label: macos-15-xcuitest
+            runner: macos-15
+            driver_mode: xcuitest
+            appium_driver: xcuitest@13.8.0
+            native_web_tap: 'true'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -29,43 +49,57 @@ jobs:
         run: |
           npm ci --prefix ios-appium
           echo "APPIUM_HOME=$RUNNER_TEMP/appium-home" >> "$GITHUB_ENV"
-      - name: Cache the Appium XCUITest driver
+      - name: Cache the Appium driver
         id: driver-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.APPIUM_HOME }}
-          key: ios-appium4-xcuitest13.8.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios-appium/package-lock.json') }}
-      - name: Install the Appium XCUITest driver
+          key: ios-appium4-${{ matrix.appium_driver }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios-appium/package-lock.json') }}
+      - name: Install the Appium driver
         if: steps.driver-cache.outputs.cache-hit != 'true'
-        run: ios-appium/node_modules/.bin/appium driver install xcuitest@13.8.0
-      - name: Save the Appium XCUITest driver
+        run: ios-appium/node_modules/.bin/appium driver install ${{ matrix.appium_driver }}
+      - name: Save the Appium driver
         if: steps.driver-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.APPIUM_HOME }}
           key: ${{ steps.driver-cache.outputs.cache-primary-key }}
-      - name: Resolve the iPhone 17 simulator
+      - name: Resolve available iPhone simulator
         run: |
           xcodebuild -version
           xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devices = json.load(sys.stdin)["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"]
-          device = next(device for device in devices if device["name"] == "iPhone 17")
-          print("SIMULATOR_UDID=" + device["udid"])
-          print("SAFARI_HISTORY_DB=" + device["dataPath"] + "/Library/Safari/History.db")
+          import json, re, sys
+          data = json.load(sys.stdin)["devices"]
+          runtimes = []
+          for runtime, devices in data.items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              iphones = [d for d in devices if d.get("isAvailable", True) and d["name"].startswith("iPhone")]
+              if iphones:
+                  runtimes.append(((int(m.group(1)), int(m.group(2))), runtime, iphones))
+          if not runtimes:
+              raise SystemExit("No available iPhone simulator found")
+          runtimes.sort(reverse=True)
+          (major, minor), runtime, iphones = runtimes[0]
+          preferred = next((d for d in iphones if re.fullmatch(r"iPhone \d+", d["name"])), iphones[0])
+          print("SIMULATOR_UDID=" + preferred["udid"])
+          print("SIMULATOR_NAME=" + preferred["name"])
+          print(f"SIMULATOR_IOS_VERSION={major}.{minor}")
           ' >> "$GITHUB_ENV"
-      - name: Restore the standalone FFmpeg package
+          grep '^SIMULATOR_' "$GITHUB_ENV"
+      - name: Restore prebuilt FFmpeg wheel
         id: ffmpeg-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ios-ffmpeg
           key: ios-video-ffmpeg-imageio-0.6.0-${{ runner.os }}-${{ runner.arch }}
-      - name: Prepare the standalone FFmpeg package
+      - name: Install prebuilt FFmpeg wheel (fast, no brew)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: |
           python3 -m pip install --disable-pip-version-check --only-binary=:all: \
             --no-deps --target "$RUNNER_TEMP/ios-ffmpeg" imageio-ffmpeg==0.6.0
-      - name: Save the standalone FFmpeg package
+      - name: Save prebuilt FFmpeg wheel
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
@@ -73,23 +107,24 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Run recorded Safari smoke test
         env:
+          IOS_DRIVER_MODE: ${{ matrix.driver_mode }}
+          NATIVE_WEB_TAP: ${{ matrix.native_web_tap }}
           SMOKE_START_URL: ${{ secrets.ONCE_SAFARI_START_URL }}
           SMOKE_START_LABEL: ${{ secrets.ONCE_SAFARI_LINK_LABEL }}
           SMOKE_DESTINATION_LABEL: ${{ secrets.ONCE_SAFARI_DESTINATION_LABEL }}
-        run: bash ios-appium/run-recorded-smoke.sh
+        run: bash ios-appium/run-capybara-probe.sh
       - name: Upload Safari diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-appium-diagnostics
+          name: diagnostics-${{ matrix.label }}
           path: |
             ${{ runner.temp }}/ios-appium-recording/*.log
             ${{ runner.temp }}/ios-appium-recording/*.png
-            ${{ runner.temp }}/ios-appium-recording/*.xml
           if-no-files-found: warn
-      - name: Compress the screen recording
+      - name: Compress screen recording (fast)
         if: always()
-        timeout-minutes: 4
+        timeout-minutes: 3
         run: |
           original="$RUNNER_TEMP/iphone-safari-original.mp4"
           [[ -s "$original" ]] || exit 0
@@ -98,10 +133,10 @@ jobs:
           output="$RUNNER_TEMP/ios-appium-recording/iphone-safari.mp4"
           bash ios-appium/compress-recording.sh "$original" "$RUNNER_TEMP/iphone-safari-compressed.mp4"
           mv "$RUNNER_TEMP/iphone-safari-compressed.mp4" "$output"
-      - name: Upload the compressed recording
+      - name: Upload compressed recording
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-appium-recording
+          name: recording-${{ matrix.label }}
           path: ${{ runner.temp }}/ios-appium-recording/iphone-safari.mp4
           if-no-files-found: warn
