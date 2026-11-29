@@ -82,10 +82,13 @@ record_pid=$!
 sleep 1
 
 export BUNDLE_GEMFILE="$PWD/android-appium/Gemfile"
+export SCREENSHOT_PATH="$output/final.png"
 status=0
 bundle exec ruby ios-appium/capybara_safari_smoke.rb 2>&1 | tee "$output/test.log" || status=$?
 
-xcrun simctl io "$SIMULATOR_UDID" screenshot "$output/final.png" || true
+if [[ ! -s "$output/final.png" ]]; then
+  xcrun simctl io "$SIMULATOR_UDID" screenshot "$output/final.png" || true
+fi
 
 # Stop recording cleanly before exiting so the MP4 moov atom is finalized
 if [[ -n "${record_pid:-}" ]]; then

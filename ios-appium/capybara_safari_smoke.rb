@@ -150,11 +150,7 @@ begin
     ['w3c_touch_action', -> {
       actions = session.driver.browser.action
       actions.add_pointer_input(:touch, 'finger')
-      actions.move_to(start_link.native, device: 'finger')
-             .pointer_down(:left, device: 'finger')
-             .pause(device: 'finger', duration: 0.05)
-             .pointer_up(:left, device: 'finger')
-             .perform
+      actions.click(start_link.native, device: 'finger').perform
     }],
     ['js_click', -> {
       session.execute_script('arguments[0].click()', start_link)
@@ -186,23 +182,36 @@ begin
   puts "CLICK_METHOD=#{succeeded_method}"
 
   unless destination_label.empty?
-    destination = session.find(:link, destination_label, exact: true, visible: :all, match: :first)
-    puts 'Scrolling to the destination consultation link'
-    session.execute_script("arguments[0].scrollIntoView({ block: 'center' })", destination)
-    sleep 1
-    in_viewport = session.evaluate_script(<<~JS, destination)
-      (() => {
-        const { top, right, bottom, left } = arguments[0].getBoundingClientRect();
-        const viewport = window.visualViewport;
-        return top >= viewport.offsetTop && left >= viewport.offsetLeft &&
-          bottom <= viewport.offsetTop + viewport.height &&
-          right <= viewport.offsetLeft + viewport.width;
-      })()
-    JS
+    retries = 0
+    begin
+      destination = session.find(:link, destination_label, exact: true, visible: :all, match: :first)
+      puts 'Scrolling to the destination consultation link'
+      session.execute_script("arguments[0].scrollIntoView({ block: 'center' })", destination)
+      sleep 1
+      in_viewport = session.evaluate_script(<<~JS, destination)
+        (() => {
+          const { top, right, bottom, left } = arguments[0].getBoundingClientRect();
+          const viewport = window.visualViewport;
+          return top >= viewport.offsetTop && left >= viewport.offsetLeft &&
+            bottom <= viewport.offsetTop + viewport.height &&
+            right <= viewport.offsetLeft + viewport.width;
+        })()
+      JS
+    rescue Selenium::WebDriver::Error::StaleElementReferenceError
+      retries += 1
+      raise if retries >= 3
+
+      warn "Stale element while checking destination link; retrying (#{retries}/3)"
+      sleep 1
+      retry
+    end
     puts "Destination link visible in viewport: #{in_viewport}"
     raise 'Destination consultation link is outside the visible screen' unless in_viewport
   end
 
+  if ENV['SCREENSHOT_PATH']
+    system('xcrun', 'simctl', 'io', udid, 'screenshot', ENV['SCREENSHOT_PATH'])
+  end
   sleep 2
   puts "PASS: Reached #{expected_path} via #{succeeded_method}"
 ensure

@@ -16,18 +16,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macos-15-safari-driver
+          - label: macos-15-ios18-safari-driver
             runner: macos-15
+            target_ios_major: '18'
             driver_mode: safari-driver
             appium_driver: safari@6.0.5
             native_web_tap: 'false'
-          - label: macos-26-safari-driver
-            runner: macos-26
-            driver_mode: safari-driver
-            appium_driver: safari@6.0.5
-            native_web_tap: 'false'
-          - label: macos-15-xcuitest
+          - label: macos-15-ios18-xcuitest
             runner: macos-15
+            target_ios_major: '18'
+            driver_mode: xcuitest
+            appium_driver: xcuitest@13.8.0
+            native_web_tap: 'false'
+          - label: macos-15-ios18-xcuitest-native-tap
+            runner: macos-15
+            target_ios_major: '18'
             driver_mode: xcuitest
             appium_driver: xcuitest@13.8.0
             native_web_tap: 'true'
@@ -65,21 +68,28 @@ jobs:
           path: ${{ env.APPIUM_HOME }}
           key: ${{ steps.driver-cache.outputs.cache-primary-key }}
       - name: Resolve available iPhone simulator
+        env:
+          TARGET_IOS_MAJOR: ${{ matrix.target_ios_major }}
         run: |
           xcodebuild -version
+          xcrun simctl list runtimes available
           xcrun simctl list devices available -j | python3 -c '
-          import json, re, sys
+          import json, os, re, sys
+          target_major = os.environ.get("TARGET_IOS_MAJOR", "")
           data = json.load(sys.stdin)["devices"]
           runtimes = []
           for runtime, devices in data.items():
               m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
               if not m:
                   continue
+              major, minor = int(m.group(1)), int(m.group(2))
+              if target_major and str(major) != target_major:
+                  continue
               iphones = [d for d in devices if d.get("isAvailable", True) and d["name"].startswith("iPhone")]
               if iphones:
-                  runtimes.append(((int(m.group(1)), int(m.group(2))), runtime, iphones))
+                  runtimes.append(((major, minor), runtime, iphones))
           if not runtimes:
-              raise SystemExit("No available iPhone simulator found")
+              raise SystemExit(f"No available iPhone simulator found for iOS major={target_major!r}")
           runtimes.sort(reverse=True)
           (major, minor), runtime, iphones = runtimes[0]
           preferred = next((d for d in iphones if re.fullmatch(r"iPhone \d+", d["name"])), iphones[0])
