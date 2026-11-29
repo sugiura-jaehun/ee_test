@@ -1,4 +1,4 @@
-name: iPhone Safari Capybara Appium Probe
+name: iPhone Safari with Capybara and Appium
 on:
   push:
     branches: [ios-safari-capybara-probe]
@@ -9,31 +9,9 @@ permissions:
 
 jobs:
   safari:
-    name: ${{ matrix.label }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 18
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macos-15-ios18-safari-driver
-            runner: macos-15
-            target_ios_major: '18'
-            driver_mode: safari-driver
-            appium_driver: safari@6.0.5
-            native_web_tap: 'false'
-          - label: macos-15-ios18-xcuitest
-            runner: macos-15
-            target_ios_major: '18'
-            driver_mode: xcuitest
-            appium_driver: xcuitest@13.8.0
-            native_web_tap: 'false'
-          - label: macos-15-ios18-xcuitest-native-tap
-            runner: macos-15
-            target_ios_major: '18'
-            driver_mode: xcuitest
-            appium_driver: xcuitest@13.8.0
-            native_web_tap: 'true'
+    name: iOS 18 Safari (Capybara + Selenium + Appium)
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
@@ -52,44 +30,37 @@ jobs:
         run: |
           npm ci --prefix ios-appium
           echo "APPIUM_HOME=$RUNNER_TEMP/appium-home" >> "$GITHUB_ENV"
-      - name: Cache the Appium driver
+      - name: Cache the Appium Safari driver
         id: driver-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.APPIUM_HOME }}
-          key: ios-appium4-${{ matrix.appium_driver }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios-appium/package-lock.json') }}
-      - name: Install the Appium driver
+          key: ios-appium4-safari@6.0.5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios-appium/package-lock.json') }}
+      - name: Install the Appium Safari driver
         if: steps.driver-cache.outputs.cache-hit != 'true'
-        run: ios-appium/node_modules/.bin/appium driver install ${{ matrix.appium_driver }}
-      - name: Save the Appium driver
+        run: ios-appium/node_modules/.bin/appium driver install safari@6.0.5
+      - name: Save the Appium Safari driver
         if: steps.driver-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.APPIUM_HOME }}
           key: ${{ steps.driver-cache.outputs.cache-primary-key }}
-      - name: Resolve available iPhone simulator
-        env:
-          TARGET_IOS_MAJOR: ${{ matrix.target_ios_major }}
+      - name: Resolve iOS 18 iPhone simulator
         run: |
           xcodebuild -version
-          xcrun simctl list runtimes available
           xcrun simctl list devices available -j | python3 -c '
-          import json, os, re, sys
-          target_major = os.environ.get("TARGET_IOS_MAJOR", "")
+          import json, re, sys
           data = json.load(sys.stdin)["devices"]
           runtimes = []
           for runtime, devices in data.items():
               m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
-              if not m:
-                  continue
-              major, minor = int(m.group(1)), int(m.group(2))
-              if target_major and str(major) != target_major:
+              if not m or int(m.group(1)) != 18:
                   continue
               iphones = [d for d in devices if d.get("isAvailable", True) and d["name"].startswith("iPhone")]
               if iphones:
-                  runtimes.append(((major, minor), runtime, iphones))
+                  runtimes.append(((int(m.group(1)), int(m.group(2))), runtime, iphones))
           if not runtimes:
-              raise SystemExit(f"No available iPhone simulator found for iOS major={target_major!r}")
+              raise SystemExit("No available iOS 18 iPhone simulator found")
           runtimes.sort(reverse=True)
           (major, minor), runtime, iphones = runtimes[0]
           preferred = next((d for d in iphones if re.fullmatch(r"iPhone \d+", d["name"])), iphones[0])
@@ -117,8 +88,7 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Run recorded Safari smoke test
         env:
-          IOS_DRIVER_MODE: ${{ matrix.driver_mode }}
-          NATIVE_WEB_TAP: ${{ matrix.native_web_tap }}
+          IOS_DRIVER_MODE: safari-driver
           SMOKE_START_URL: ${{ secrets.ONCE_SAFARI_START_URL }}
           SMOKE_START_LABEL: ${{ secrets.ONCE_SAFARI_LINK_LABEL }}
           SMOKE_DESTINATION_LABEL: ${{ secrets.ONCE_SAFARI_DESTINATION_LABEL }}
@@ -127,7 +97,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: diagnostics-${{ matrix.label }}
+          name: ios-appium-diagnostics
           path: |
             ${{ runner.temp }}/ios-appium-recording/*.log
             ${{ runner.temp }}/ios-appium-recording/*.png
@@ -147,6 +117,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: recording-${{ matrix.label }}
+          name: ios-appium-recording
           path: ${{ runner.temp }}/ios-appium-recording/iphone-safari.mp4
           if-no-files-found: warn
