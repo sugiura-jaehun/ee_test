@@ -9,8 +9,8 @@ permissions:
 
 jobs:
   safari:
-    name: iOS 18 Safari (Capybara + Selenium + Appium)
-    runs-on: macos-15
+    name: iOS 26.5 Safari (Capybara + Selenium + Appium)
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
@@ -45,7 +45,7 @@ jobs:
         with:
           path: ${{ env.APPIUM_HOME }}
           key: ${{ steps.driver-cache.outputs.cache-primary-key }}
-      - name: Resolve iOS 18 iPhone simulator
+      - name: Resolve iOS 26.5 iPhone simulator
         run: |
           xcodebuild -version
           xcrun simctl list devices available -j | python3 -c '
@@ -54,13 +54,13 @@ jobs:
           runtimes = []
           for runtime, devices in data.items():
               m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
-              if not m or int(m.group(1)) != 18:
+              if not m or int(m.group(1)) != 26:
                   continue
               iphones = [d for d in devices if d.get("isAvailable", True) and d["name"].startswith("iPhone")]
               if iphones:
                   runtimes.append(((int(m.group(1)), int(m.group(2))), runtime, iphones))
           if not runtimes:
-              raise SystemExit("No available iOS 18 iPhone simulator found")
+              raise SystemExit("No available iOS 26 iPhone simulator found")
           runtimes.sort(reverse=True)
           (major, minor), runtime, iphones = runtimes[0]
           preferred = next((d for d in iphones if re.fullmatch(r"iPhone \d+", d["name"])), iphones[0])
